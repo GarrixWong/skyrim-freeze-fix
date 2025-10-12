@@ -1,0 +1,55 @@
+{
+    __meta__ = {
+        version = "1.0"
+    },
+    ["windows|x64"] = {
+        ["cmake#f56260b5"] = {
+            repo = {
+                branch = "master",
+                commit = "928f597a08ca6b041dcf9a2fe51e44f64e46bdec",
+                url = "https://gitee.com/tboox/xmake-repo.git"
+            },
+            version = "3.31.6-msvc6"
+        },
+        ["directxmath#f56260b5"] = {
+            repo = {
+                branch = "master",
+                commit = "928f597a08ca6b041dcf9a2fe51e44f64e46bdec",
+                url = "https://gitee.com/tboox/xmake-repo.git"
+            },
+            version = "2024.02"
+        },
+        ["directxtk#f56260b5"] = {
+            repo = {
+                branch = "master",
+                commit = "928f597a08ca6b041dcf9a2fe51e44f64e46bdec",
+                url = "https://gitee.com/tboox/xmake-repo.git"
+            },
+            version = "24.2.0"
+        },
+        ["ninja#f56260b5"] = {
+            repo = {
+                branch = "master",
+                commit = "928f597a08ca6b041dcf9a2fe51e44f64e46bdec",
+                url = "https://gitee.com/tboox/xmake-repo.git"
+            },
+            version = "1.12.1"
+        },
+        ["rapidcsv#f56260b5"] = {
+            repo = {
+                branch = "master",
+                commit = "928f597a08ca6b041dcf9a2fe51e44f64e46bdec",
+                url = "https://gitee.com/tboox/xmake-repo.git"
+            },
+            version = "v8.89"
+        },
+        ["spdlog#09c8c173"] = {
+            repo = {
+                branch = "master",
+                commit = "928f597a08ca6b041dcf9a2fe51e44f64e46bdec",
+                url = "https://gitee.com/tboox/xmake-repo.git"
+            },
+            version = "v1.15.3"
+        }
+    }
+}
