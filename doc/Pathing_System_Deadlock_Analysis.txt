@@ -1,0 +1,959 @@
+================================================================================
+    SkyrimSE Pathing System Deadlock Analysis
+    Creation Engine - PathingTaskData Mutex Starvation
+================================================================================
+
+Date:       2026-03-21
+Binary:     SkyrimSE.exe (Special Edition)
+Symptom:    Complete game freeze (all threads stalled)
+Root Cause: Virtual destructor called inside critical section leads to
+            indefinite mutex hold, blocking all pathing worker threads
+            and cascading into main thread stall.
+
+
+================================================================================
+1. EXECUTIVE SUMMARY
+================================================================================
+
+A deadlock occurs in the Creation Engine's pathing subsystem when the pathing
+dispatcher thread (Thread 19) processes completed pathfinding notifications.
+The function FUN_1410e3160 acquires the notification queue mutex at
+pathingManager+0x8, then iterates the queue and calls virtual destructors on
+PathingTaskData objects whose reference count drops to zero. One such
+destructor chain (PathingTaskData::Func0 -> sub_1410E09D0 ->
+BSResource::ArchiveRegistrationTaskData::sub_140C39ED0) invokes SleepEx,
+causing the mutex to be held indefinitely.
+
+Meanwhile, 6 BSWin32TaskletManager worker threads have completed their
+pathfinding computations and attempt to enqueue results via FUN_1410e1d40,
+which requires the same mutex. All 6 spin-wait forever in
+Mutex::Lock1_140132BD0. The main game thread (Thread 0) is blocked in
+Main::Update waiting for job completion, resulting in a total game freeze.
+
+
+================================================================================
+2. AFFECTED THREADS
+================================================================================
+
+Thread#  TID    Role                    State              Detail
+-------  -----  ----------------------  -----------------  ----------------------
+  0      4e34   Main game thread        WaitForSingle      Main::Update+0x5ed
+  7      4340   TaskletWorker           Sleep (spin-lock)  Func2+0x287 (status=1)
+  8      5a0c   TaskletWorker           Sleep (spin-lock)  Func2+0x287 (status=1)
+  9      2fac   TaskletWorker           Sleep (spin-lock)  Func2+0x287 (status=1)
+ 10      3ac8   TaskletWorker           Sleep (spin-lock)  Func2+0x1c4 (status=0)
+ 11      31e4   TaskletWorker           Sleep (spin-lock)  Func2+0x287 (status=1)
+ 12      43cc   TaskletWorker           Sleep (spin-lock)  Func2+0x287 (status=1)
+ 19      5d58   Pathing dispatcher      SleepEx            HOLDS the mutex
+
+All other threads (~100 total) are in normal wait states (thread pool idle,
+GPU driver waits, audio, input, mod plugin threads, etc.) and are not directly
+involved in the deadlock.
+
+
+================================================================================
+3. CONTENDED MUTEX
+================================================================================
+
+All 6 blocked worker threads pass the same first argument (rcx) to
+Mutex::Lock1_140132BD0:
+
+    Thread  7 frame 02: rcx = 0x00000229`73d50108
+    Thread  8 frame 02: rcx = 0x00000229`73d50108
+    Thread  9 frame 02: rcx = 0x00000229`73d50108
+    Thread 10 frame 02: rcx = 0x00000229`73d50108
+    Thread 11 frame 02: rcx = 0x00000229`73d50108
+    Thread 12 frame 02: rcx = 0x00000229`73d50108
+
+This is the Mutex at pathingManager + 0x8, where pathingManager base address
+is 0x00000229`73d50100.
+
+The Mutex implementation (Mutex::Lock1_140132BD0) is a non-yielding spinlock
+with Sleep fallback. It has NO timeout or deadlock detection:
+
+    void Mutex::Lock1(Mutex *mtx, uint32_t spin_count) {
+        if (mtx->ThreadId == GetCurrentThreadId()) {
+            InterlockedIncrement(&mtx->LockCount);   // reentrant
+            return;
+        }
+        // Phase 1: busy-spin with _mm_pause() up to spin_count iterations
+        while (InterlockedCompareExchange(&mtx->LockCount, 1, 0) != 0) {
+            _mm_pause();
+            if (++spins >= spin_count) break;
+        }
+        // Phase 2: Sleep loop (INFINITE, no timeout)
+        while (true) {
+            Sleep(0);
+            if (InterlockedCompareExchange(&mtx->LockCount, 1, 0) == 0) break;
+            Sleep(1);
+            if (InterlockedCompareExchange(&mtx->LockCount, 1, 0) == 0) break;
+            if (retries >= 10000) retries = 0;  // restart, never gives up
+        }
+    }
+
+
+================================================================================
+4. THREAD 19 - THE MUTEX HOLDER (ROOT CAUSE)
+================================================================================
+
+Full call stack of Thread 19:
+
+    00 ntdll!NtDelayExecution+0x14
+    01 KERNELBASE!SleepEx+0x9e
+    02 SkyrimSE!BSResource::ArchiveRegistrationTaskData::sub_140C39ED0+0x2d
+    03 SkyrimSE!PathingTaskData::Func0_1410E3E00+0x14
+    04 SkyrimSE!FUN_1410e3160+0x6f                        <-- HOLDS manager+8 lock
+    05 SkyrimSE!FUN_1410e2110+0x1e3
+    06 SkyrimSE!FUN_1410e0580+0x45
+    07 SkyrimSE!Main::sub_1405B3B80+0x5a
+    08 SkyrimSE!Job_Pathing_and_nav_mesh_140640D20+0x39
+    09 SkyrimSE!JobList::Process_140C329B0+0xd1
+    0a SkyrimSE!BSJobs__JobThread::Func1_140C34930+0x318
+    0b SkyrimSE!StartAddress_0_140C0D680+0x3d
+
+4.1 Call Chain Explanation (bottom-up)
+
+    Job_Pathing_and_nav_mesh_140640D20
+      The engine's job scheduler dispatches a "Pathing and NavMesh" job.
+
+    FUN_1410e0580 (Pathing Tick Wrapper)
+      Sets TLS state marker to 78 ("pathing"), then calls FUN_1410e2110.
+
+    FUN_1410e2110 (Pathing System Update)
+      The main pathing update function. Acquires a coordination mutex at
+      manager+64, checks system state, then calls FUN_1410e3160 to drain
+      the notification queue.
+
+    FUN_1410e3160 (Notification Queue Drain) <-- KEY FUNCTION
+      Acquires Mutex at manager+8 (0x229`73d50108).
+      Iterates the notification queue (manager+4296) and for each entry,
+      decrements its reference count. If refcount reaches zero, calls the
+      virtual destructor: obj->vtable[0](obj, 1).
+      THE MUTEX IS STILL HELD during these destructor calls.
+
+    PathingTaskData::Func0_1410E3E00 (Virtual Destructor)
+      vtable slot 0 for PathingTaskData. Calls sub_1410E09D0 (the real
+      destructor body), then optionally frees memory.
+
+    PathingTaskData::sub_1410E09D0 (Destructor Body)
+      Performs extensive cleanup:
+        - Iterates and releases path node arrays
+        - Calls FUN_1410a59f0 on each path segment
+        - Releases BSTArray allocations
+        - Decrements reference counts on dependent objects
+        - Calls further virtual destructors on sub-objects
+        - Finally calls base class destructor: sub_140C39ED0
+
+    BSResource::ArchiveRegistrationTaskData::sub_140C39ED0 (Base Destructor)
+      The base class destructor for engine task data. Calls SleepEx in a
+      loop, likely waiting for the task to be fully dequeued from internal
+      scheduling structures before destruction completes.
+
+4.2 The Critical Bug in FUN_1410e3160
+
+Decompiled pseudocode of the problematic section:
+
+    void FUN_1410e3160(__int64 pathingManager) {
+        // ============ LOCK ACQUIRED ============
+        Mutex::Lock1((Mutex *)(pathingManager + 8), 0);
+
+        // Process notification queue
+        entries = *(pathingManager + 4296);
+        count   = *(pathingManager + 4312);
+        if (entries && count) {
+            do {
+                obj = *entries;
+                if (obj && InterlockedDecrement(&obj->refcount) == 0)
+                    obj->vtable[0](obj, 1);    // BUG: destructor inside lock
+                                               // Address: 0x1410e31cd
+                                               // Thread 19 offset: +0x6f
+                ++entries;
+            } while (--count);
+        }
+
+        // Process result queue (similar pattern with destructors)
+        for (i = 0; i < *(pathingManager + 32); ++i) {
+            // ... collect entries and release refcounts ...
+            // ... more destructor calls inside the lock ...
+        }
+
+        // ============ LOCK RELEASED ============
+        if (v2->ThreadId == GetCurrentThreadId()) {
+            // ... standard unlock sequence ...
+        }
+
+        // Further processing with a different lock (MutexRW at mgr+4240)
+        // ...
+    }
+
+The destructor call at 0x1410e31cd (FUN_1410e3160+0x6f) is executed WHILE
+the mutex at pathingManager+8 is held. This is exactly where Thread 19 is
+stuck according to the call stack.
+
+
+================================================================================
+5. WORKER THREADS 7-12 - THE BLOCKED THREADS
+================================================================================
+
+All 6 worker threads share an identical call pattern:
+
+    00 ntdll!NtDelayExecution+0x14
+    01 KERNELBASE!SleepEx+0x9e
+    02 SkyrimSE!Mutex::Lock1_140132BD0+0x8a           <-- spinning on lock
+    03 SkyrimSE!FUN_1410e1d40+0x32                    <-- wants manager+8
+    04 SkyrimSE!PathingTaskData::Func2_1410E0C80+0x287 or +0x1c4
+    05 SkyrimSE!BSWin32TaskletManager::sub_140C3B690+0xd5
+    06 SkyrimSE!BSWin32TaskletManager::ThreadProc+0x16
+
+5.1 Offset Analysis
+
+    +0x287 = 0x1410E0F07 (return address after call at 0x1410E0F02)
+      This is the call to FUN_1410e1d40 in the "pathfinding failed" branch.
+      The status parameter is 1 (failure).
+      5 threads are at this offset.
+
+    +0x1c4 = 0x1410E0E44 (return address after call at 0x1410E0E3F)
+      This is the call to FUN_1410e1d40 in the "pathfinding succeeded" branch.
+      The status parameter is 0 (success).
+      1 thread is at this offset.
+
+5.2 What FUN_1410e1d40 Does
+
+    void FUN_1410e1d40(__int64 mgr, unsigned int *status) {
+        Mutex::Lock1((Mutex *)(mgr + 8));       // <-- BLOCKS HERE
+        FUN_1410e4000((mgr + 16), status);      // Add entry to notify queue
+        Mutex::Unlock(mgr + 8);
+    }
+
+    FUN_1410e4000 performs BSTArrayBase::AddUninitialized to append the
+    completed task result (status + PathingTaskData pointer) to the
+    notification queue at mgr+16. This is the same queue that Thread 19
+    is draining in FUN_1410e3160.
+
+5.3 State at Blocking Point
+
+At the time of blocking, each worker thread has ALREADY completed:
+  - FUN_1410e2e60: acquired/released pathing system gate (incrementing
+    active worker count)
+  - MemoryManager::AllocateIMemoryHeap: allocated PathingResult (0xB0 bytes)
+  - Pathing::sub_1410A7F90: executed actual pathfinding
+  - FUN_1410dfa20: submitted result to the task's own result queue
+    (using a DIFFERENT mutex, already released)
+
+The workers hold NO OTHER LOCKS at the blocking point.
+
+
+================================================================================
+6. THREAD 0 - MAIN THREAD (CASCADE VICTIM)
+================================================================================
+
+    00 ntdll!NtWaitForSingleObject+0x14
+    01 KERNELBASE!WaitForSingleObjectEx+0x8e
+    02 SkyrimSE!FUN_1405765d0+0x2f
+    03 SkyrimSE!Main::Update_1405B2FF0+0x5ed
+    04 hdtSMP64+0x4dec0
+    05 SkyrimSE!MainLoop_1405AF3D0+0x124
+
+The main game thread is in Main::Update, waiting for a synchronization
+object (likely a job completion event). Since Thread 19 (the pathing job
+thread) is deadlocked, and the 6 worker threads cannot complete their
+tasks, the job never finishes. The main thread waits indefinitely,
+causing the visible game freeze.
+
+
+================================================================================
+7. DEADLOCK DIAGRAM
+================================================================================
+
+    Thread 19 (Pathing Dispatcher)        Threads 7-12 (6 Workers)
+    ================================      ================================
+
+    FUN_1410e3160:                         PathingTaskData::Func2:
+      |                                     |
+      +-- Lock(manager+8) SUCCESS           +-- Pathfinding complete
+      |     Mutex at 0x229`73d50108         |
+      |                                     +-- FUN_1410dfa20 (result queue)
+      +-- Iterate notification queue        |     Lock/Unlock different mutex
+      |     |                               |
+      |     +-- refcount-- on entry         +-- FUN_1410e1d40:
+      |     |                               |     |
+      |     +-- refcount == 0?              |     +-- Lock(manager+8)
+      |           |                         |     |     Mutex 0x229`73d50108
+      |           YES                       |     |     |
+      |           |                         |     |     +-- CAS fails (held!)
+      |           +-- vtable[0](obj,1)      |     |     |
+      |           |    = Func0              |     |     +-- _mm_pause loop
+      |           |      |                  |     |     |
+      |           |      +-- sub_1410E09D0  |     |     +-- Sleep(0) / Sleep(1)
+      |           |      |    (destructor)  |     |     |     FOREVER...
+      |           |      |      |           |     |     |
+      |           |      |      +-- ...cleanup...       |
+      |           |      |      |           |     |     |
+      |           |      |      +-- sub_140C39ED0       |
+      |           |      |           |      |     |     |
+      |           |      |           +-- SleepEx  |     |
+      |           |      |           |   (waiting)|     |
+      |           |      |           |      |     |     |
+      |           |      |           +--?-->|  MAY NEED workers to progress
+      |           |      |                  |     |
+      +-- Unlock(manager+8)                 |     |
+      |     NEVER REACHED                   |     +-- NEVER ACQUIRES LOCK
+      |                                     |
+    ================================      ================================
+
+    Thread 0 (Main Thread)
+    ================================
+    Main::Update
+      |
+      +-- WaitForSingleObject
+      |     Waiting for pathing job
+      |     to complete...
+      |     NEVER SIGNALED
+      |
+    ================================
+
+                        >>> TOTAL GAME FREEZE <<<
+
+
+================================================================================
+8. PATHINGMANAGER OBJECT LAYOUT (PARTIAL RECONSTRUCTION)
+================================================================================
+
+    Offset    Size   Field                    Purpose
+    --------  -----  -----------------------  ---------------------------------
+    +0x00     8      vtable pointer           Virtual function table
+    +0x08     8      notifyQueueMutex         Mutex protecting notify queue
+                                              THE CONTENDED LOCK
+    +0x10     8      resultQueue.data         Pointer to result queue array
+    +0x18     -      (result queue fields)
+    +0x20     4      resultQueue.count        Number of entries in result queue
+    +0x28     4      state / flags            Pathing system state
+    +0x2C     4      (sub-state)
+    +0x30     8      coordinationMutex        Second mutex (at +0x30/+0x40)
+    ...
+    +0x1090   8      (MutexRW)                Read/write lock for task list
+                     (offset 4240 decimal)
+    +0x10C8   8      pendingDestroyQueue.data Array of tasks to destroy
+                     (offset 4296 decimal)
+    +0x10D8   4      pendingDestroyQueue.count
+                     (offset 4312 decimal)
+
+
+================================================================================
+9. PATHFINGTASKDATA OBJECT LAYOUT (PARTIAL RECONSTRUCTION)
+================================================================================
+
+    Offset    Size   Field              Purpose
+    --------  -----  -----------------  ----------------------------------------
+    +0x00     8      vtable             [0]=Func0 (destructor)
+                                        [1]=Func1
+                                        [2]=Func2 (worker entry point)
+    +0x08     1      needsRetry         Set to 1 when system busy, retry later
+    +0x28     4      refCount           Atomic reference count (interlocked)
+    +0x30     8      pathRequest        BSPathingLocation pair (start/end)
+    +0x38     8      pathingResult      Smart pointer to PathingResult (0xB0 obj)
+    +0x80     8      resultQueue        Per-task result queue object
+    +0x88     1      isCancelled        Task cancellation flag
+    +0x89     1      isAborted          Task abort flag
+
+
+================================================================================
+10. ROOT CAUSE CLASSIFICATION
+================================================================================
+
+Type:       Lock-Holding-During-Blocking-Call (variant of Priority Inversion)
+Severity:   Critical (total application freeze, requires force-kill)
+Component:  Pathing notification queue drain (FUN_1410e3160)
+Trigger:    PathingTaskData destructor calling SleepEx while notification
+            queue mutex is held
+
+The fundamental violation is calling an unbounded blocking operation (virtual
+destructor -> SleepEx) inside a critical section that protects a shared
+producer-consumer queue.
+
+Contributing factors:
+  1. The base class destructor (BSResource::ArchiveRegistrationTaskData::
+     sub_140C39ED0) performs a blocking wait (SleepEx) as part of its
+     teardown protocol, waiting for the task to be fully dequeued from
+     internal engine scheduling structures.
+
+  2. The Mutex::Lock1 implementation has no timeout mechanism. Once the
+     lock holder blocks, all waiters spin-then-sleep forever with no
+     deadlock detection or recovery.
+
+  3. The producer-consumer pattern is inverted during queue drain: the
+     consumer (Thread 19) holds the lock and blocks, while producers
+     (worker threads 7-12) cannot enqueue their results. If the
+     destructor's SleepEx is waiting for a condition that requires worker
+     thread progress, this becomes a true circular deadlock.
+
+
+================================================================================
+11. RECOMMENDED FIX
+================================================================================
+
+The fix is to separate the "collect items to destroy" phase (which needs the
+lock) from the "actually destroy items" phase (which must NOT hold the lock).
+
+CURRENT (BUGGY) CODE:
+
+    void FUN_1410e3160(__int64 mgr) {
+        Mutex::Lock(mgr + 8);
+
+        entries = *(mgr + 4296);
+        count = *(mgr + 4312);
+        for (i = 0; i < count; i++) {
+            obj = entries[i];
+            if (obj && --obj->refcount == 0)
+                obj->vtable[0](obj, 1);     // DESTRUCTOR INSIDE LOCK
+        }
+        *(mgr + 4312) = 0;
+
+        // ... similar pattern for result queue ...
+
+        Mutex::Unlock(mgr + 8);
+    }
+
+CORRECTED CODE:
+
+    void FUN_1410e3160_fixed(__int64 mgr) {
+        // Phase 1: Collect under lock
+        temp_destroy_list = {};
+
+        Mutex::Lock(mgr + 8);
+
+        entries = *(mgr + 4296);
+        count = *(mgr + 4312);
+        for (i = 0; i < count; i++) {
+            obj = entries[i];
+            if (obj && --obj->refcount == 0)
+                temp_destroy_list.push(obj);    // Collect, don't destroy
+            // else: refcount > 0, still referenced, skip
+        }
+        *(mgr + 4312) = 0;
+
+        // ... collect from result queue similarly ...
+
+        Mutex::Unlock(mgr + 8);
+
+        // Phase 2: Destroy outside lock
+        for (obj in temp_destroy_list) {
+            obj->vtable[0](obj, 1);             // Safe: no lock held
+        }
+    }
+
+This pattern ("collect-then-release-then-destroy") is a standard technique
+for avoiding lock-ordering issues when destroying objects that may perform
+blocking operations during teardown.
+
+Alternative mitigations:
+  - Add a timeout to Mutex::Lock1 with a fallback/error path
+  - Make the base class destructor non-blocking (use deferred destruction
+    via a dedicated cleanup queue)
+  - Use lock-free queue for notifications so producers never block
+
+
+================================================================================
+12. ADDITIONAL OBSERVATIONS
+================================================================================
+
+12.1 Mod Environment
+
+The following SKSE plugins and mods are loaded (visible in thread stacks):
+  - hdtSMP64           (HDT-SMP physics)
+  - JContainers64      (Papyrus container extensions)
+  - skyrim_search_se   (Search plugin)
+  - Fuz_Ro_D_oh        (Silent voice / lip sync)
+  - Experience         (Experience leveling overhaul)
+
+While none of these mods directly participate in the deadlock, hdtSMP64
+appears in the main thread's call stack (frame 04), suggesting it may
+contribute to the main thread's blocking chain or affect frame timing.
+
+12.2 GPU Driver Threads
+
+Multiple NVIDIA driver threads (nvwgf2umx) are in normal wait states
+(OpenAdapter12, SetDependencyInfo, etc.). These are not involved in the
+deadlock but indicate the rendering pipeline is also stalled as a
+consequence of the main thread freeze.
+
+12.3 BSJobs Thread Pool
+
+Threads 16-27 show various BSJobs__JobThread instances. Most are idle
+(WaitForSingleObjectEx in Func1+0x93), indicating the job system has
+no more work to dispatch because the pathing job (Thread 19) never
+completes.
+
+
+================================================================================
+13. DEEP DIVE: WHY THE DESTRUCTOR BLOCKS (sub_140C39ED0)
+================================================================================
+
+The earlier sections identified that Thread 19 is stuck in the base class
+destructor sub_140C39ED0. This section provides the precise mechanism.
+
+13.1 The Execution Spinlock at obj+0x1C
+
+The destructor sub_140C39ED0 contains a CAS spinlock, NOT a generic SleepEx:
+
+    ; BSResource::ArchiveRegistrationTaskData::sub_140C39ED0
+    140c39ee4  mov  [rcx], rax               ; vtable = BSWin32TaskletData::vftable
+    140c39ee7  mov  edi, 1
+    140c39eec  xor  eax, eax
+    140c39eee  lock cmpxchg [rcx+1Ch], edi   ; CAS: obj+0x1C  0 -> 1
+    140c39ef3  jz   short success            ; if old==0, acquired
+    140c39ef5  xor  ecx, ecx
+    140c39ef7  call Sleep                    ; Sleep(0)
+    140c39efd  xor  eax, eax
+    140c39eff  lock cmpxchg [rbx+1Ch], edi   ; retry CAS
+    140c39f04  jnz  short 140c39ef5          ; loop until acquired
+    success:
+    140c39f06  mfence
+    140c39f15  mov  [rbx+1Ch], eax           ; release: obj+0x1C = 0
+    140c39f18  mfence
+    140c39f28  jmp  FUN_140c39dd0            ; set vtable = BSTaskletData
+
+Pseudocode:
+
+    void sub_140C39ED0(BSWin32TaskletData *obj) {
+        obj->vtable = &BSWin32TaskletData::vftable;
+
+        // Spin until the execution spinlock can be acquired
+        while (InterlockedCompareExchange(&obj->executionSpinlock, 1, 0) != 0)
+            Sleep(0);       // <-- Thread 19 loops here forever
+
+        _mm_mfence();
+        obj->groupContext = 0;
+        obj->executionSpinlock = 0;
+        _mm_mfence();
+        obj->vtable = &BSTaskletData::vftable;
+    }
+
+The field at obj+0x1C is an "execution spinlock" - a guard that prevents
+destruction while the BSWin32TaskletManager is actively executing the task.
+
+13.2 BSWin32TaskletData Object Layout
+
+    BSWin32TaskletData (size = 0x28, inherits BSTaskletData)
+    +-------+------+---------------------+------------------------------------+
+    | +0x00 |  8   | vtable              | Virtual function table             |
+    | +0x08 |  1   | needsRetry          | Set by Func2 when system busy      |
+    | +0x10 |  8   | groupContext        | Ptr to BSWin32TaskletGroupData     |
+    | +0x18 |  1   | firstRunFlag        | Cleared after first Func2 call     |
+    | +0x1C |  4   | executionSpinlock   | NON-ZERO while task is executing   |
+    | +0x20 |  8   | nextPointer         | Linked list pointer for task queue |
+    +-------+------+---------------------+------------------------------------+
+
+    PathingTaskData inherits from BSWin32TaskletData, so the spinlock at
+    +0x1C is present in every PathingTaskData object.
+
+13.3 Who Sets and Clears the Spinlock
+
+The spinlock is managed by BSWin32TaskletManager::sub_140C3B690, the worker
+thread main loop. Decompiled and annotated:
+
+    void BSWin32TaskletManager::WorkerLoop(BSWin32TaskletManager *mgr) {
+        while (!mgr->isShuttingDown) {
+            WaitForSingleObject(mgr->workEvent, INFINITE);
+
+            // Dequeue a task from the priority queue
+            EnterCriticalSection(&mgr->queueLock);
+            tasklet = DequeueFromPriorityQueue(mgr);
+            group   = tasklet->groupContext;    // tasklet+0x10
+            LeaveCriticalSection(&mgr->queueLock);
+
+            // NOTE: At this point, tasklet->executionSpinlock (+0x1C)
+            //       is NON-ZERO (set when initially queued or preserved
+            //       across re-queue). This prevents destruction.
+
+            if (tasklet && group) {
+                // === EXECUTE ===
+                if (!group->isCancelled
+                    && (!tasklet->firstRunFlag
+                        || tasklet->vtable[1](tasklet)))    // Func1 check
+                {
+                    tasklet->firstRunFlag = 0;
+                    tasklet->vtable[2](tasklet);   // Func2 (actual work)
+                    // For PathingTaskData, this is Func2_1410E0C80
+                }
+
+                // === POST-EXECUTION ===
+                if (!tasklet->needsRetry || group->isCancelled) {
+                    // ---- COMPLETION PATH ----
+                    tasklet->vtable[3](tasklet);           // Func3 cleanup
+                    tasklet->groupContext = 0;              // +0x10 = 0
+                    *(DWORD*)(tasklet + 0x1C) = 0;         // CLEAR SPINLOCK
+                    _mm_mfence();
+                    // Signal task completion to group
+                    EnterCriticalSection(&group->completionLock);
+                    group->completedCount++;
+                    if (group->completedCount == group->totalCount)
+                        allDone = true;
+                    LeaveCriticalSection(&group->completionLock);
+                    if (allDone)
+                        ReleaseSemaphore(group->completionSemaphore, 1, 0);
+                } else {
+                    // ---- RETRY PATH ----
+                    BSWin32TaskletManager::ReQueue(mgr, tasklet);
+                    // SPINLOCK IS NOT CLEARED IN THIS PATH!
+                }
+            }
+            Sleep(1);
+        }
+    }
+
+Key observation: the spinlock at +0x1C is ONLY cleared in the "completion
+path" (when needsRetry == 0 or group is cancelled). In the "retry path"
+(needsRetry != 0), the task is re-queued WITHOUT clearing the spinlock.
+
+13.4 The Re-Queue Function (sub_140C3B5C0)
+
+    void BSWin32TaskletManager::ReQueue(mgr, tasklet) {
+        EnterCriticalSection(&mgr->queueLock);
+        // Insert tasklet into priority queue based on group priority
+        priority = tasklet->groupContext->priority;
+        *tailPointer[priority] = tasklet;
+        tailPointer[priority] = &tasklet->nextPointer;
+        tasklet->nextPointer = 0;
+        tasklet->needsRetry = 0;       // Reset retry flag for next attempt
+        // NOTE: tasklet+0x1C (spinlock) is NOT modified here
+        LeaveCriticalSection(&mgr->queueLock);
+        ReleaseSemaphore(mgr->workEvent, 1, 0);
+    }
+
+The re-queue function resets needsRetry to 0 (so the next execution attempt
+starts fresh) but does NOT clear the execution spinlock. This means the
+spinlock remains non-zero from the initial dispatch through all retry cycles
+until the task finally completes.
+
+13.5 PathingTaskData::Func2 Retry Mechanism
+
+PathingTaskData::Func2_1410E0C80 sets needsRetry in several scenarios:
+
+    void PathingTaskData::Func2(PathingTaskData *a1) {
+        // ... TLS setup ...
+
+        if (FUN_1410e2e60(pathingManager)) {
+            // Pathing system available - execute pathfinding
+            // ...
+            // After pathfinding, submit result via FUN_1410e1d40
+        } else {
+            // Pathing system BUSY
+            if (pathingManager->isShuttingDown) {
+                // Submit failure result
+                FUN_1410e1d40(pathingManager, status=1);
+            } else {
+                a1->needsRetry = 1;     // <-- TRIGGERS RE-QUEUE
+                // (offset +0x08, same as BSWin32TaskletData::needsRetry)
+            }
+        }
+    }
+
+When the pathing system is busy (FUN_1410e2e60 returns false), Func2 sets
+needsRetry=1 and returns. The TaskletManager then re-queues the task.
+
+HOWEVER, even in successful paths, Func2 calls FUN_1410e1d40 to add a
+notification entry containing a reference to the PathingTaskData. If the
+task is later retried, this creates a window where:
+  - The notification queue has a reference from the PREVIOUS attempt
+  - The task is simultaneously being re-executed by a new worker
+
+13.6 The Circular Deadlock Sequence
+
+The deadlock requires this specific sequence of events:
+
+    Timeline:
+    =========
+
+    [T1] Worker A picks up PathingTaskData X from the task queue.
+         X.executionSpinlock = non-zero (set during initial queueing).
+
+    [T2] Worker A executes Func2(X).
+         Func2 determines the pathing system is busy (FUN_1410e2e60 = false)
+         OR completes but submits result with status=1 (failure).
+
+    [T3] Func2 calls FUN_1410e1d40 to add {status=1, ref_to_X} to the
+         global notification queue (mgr+16). This SUCCEEDS because
+         Thread 19 is not currently holding the mgr+8 mutex.
+         X.refcount is incremented for this queue reference.
+
+    [T4] If needsRetry was set: Worker A returns from Func2.
+         TaskletManager re-queues X via sub_140C3B5C0.
+         X.executionSpinlock REMAINS non-zero.
+         X.needsRetry is reset to 0.
+
+    [T5] Worker B (possibly one of the 6 blocked workers) picks up X.
+         X.executionSpinlock is still non-zero.
+         Worker B starts executing Func2(X).
+
+    [T6] Thread 19 runs FUN_1410e3160 (notification queue drain).
+         Thread 19 acquires mgr+8 mutex.
+         Thread 19 processes the notification entry from [T3].
+         Thread 19 decrements X.refcount. If it reaches 0:
+           Thread 19 calls X->vtable[0](X, 1)  -- destructor
+             -> PathingTaskData::sub_1410E09D0(X)
+               -> sub_140C39ED0(X)
+                 -> while (CAS(X+0x1C, 1, 0) != 0) Sleep(0);
+                    X+0x1C is NON-ZERO (Worker B is executing!)
+                    Thread 19 SPINS here.
+
+    [T7] Worker B's Func2 reaches FUN_1410e1d40.
+         FUN_1410e1d40 tries to acquire mgr+8 mutex.
+         mgr+8 is held by Thread 19.
+         Worker B BLOCKS in Mutex::Lock1 spin-sleep loop.
+
+    [T8] DEADLOCK:
+         - Thread 19 holds mgr+8, waits for X+0x1C to become 0
+         - Worker B holds X+0x1C (implicitly), waits for mgr+8
+         - Neither can make progress
+
+    The remaining 5 worker threads are collateral damage: they completed
+    their own pathfinding tasks and need mgr+8 to enqueue results, but
+    Thread 19 will never release it.
+
+13.7 Circular Wait Dependency
+
+    +---------------------------------------------------------------+
+    |                                                               |
+    |   Thread 19                           Worker B                |
+    |   ========                            ========                |
+    |                                                               |
+    |   HOLDS: mgr+8 mutex                  HOLDS: X+0x1C spinlock |
+    |          (0x229`73d50108)                (implicitly, via      |
+    |                                          TaskletMgr dispatch) |
+    |                                                               |
+    |   WAITS: X+0x1C spinlock  ---------> WAITS: mgr+8 mutex      |
+    |          (CAS 0->1 fails,                (Lock1 CAS fails,   |
+    |           current value                   held by Thread 19)  |
+    |           is non-zero)                                        |
+    |                                                               |
+    |          <--------- circular dependency --------->            |
+    |                                                               |
+    +---------------------------------------------------------------+
+
+13.8 Why refcount Reaches 0 While Spinlock Is Still Set
+
+Two independent lifetime tracking mechanisms exist for PathingTaskData,
+and they are NOT synchronized:
+
+    Mechanism        Tracks               Managed By             Cleared When
+    ---------------  --------------------  ---------------------  ---------------------
+    refCount (+0x28) Logical references    Func2's Interlocked    All logical refs
+                     (queue entries,       Increment/Decrement    released
+                     smart pointers)
+
+    spinlock (+0x1C) Physical execution    BSWin32TaskletManager  Func2 returns AND
+                     by worker thread                             needsRetry == 0
+
+In the retry scenario, these two mechanisms desynchronize:
+
+    1. Func2's first attempt adds a reference to X in the notification queue
+       (incrementing refcount).
+
+    2. The task is re-queued (spinlock stays set, needsRetry reset).
+
+    3. Thread 19 processes the notification queue, finds the reference from
+       step 1, decrements refcount. If this was the last reference,
+       refcount hits 0 and destruction is attempted.
+
+    4. But the spinlock is still set because the task was re-queued and is
+       now being executed by a different worker.
+
+    Result: The refcount says "nobody needs this object" while the spinlock
+    says "a worker is actively executing this object." The destructor trusts
+    the refcount (triggers destruction) but then blocks on the spinlock.
+
+
+================================================================================
+14. VANILLA ENGINE BUG vs. MOD-TRIGGERED CONDITION
+================================================================================
+
+14.1 Is This a Vanilla Engine Bug?
+
+YES. All code involved in the deadlock resides in SkyrimSE.exe:
+
+    Function                              Location         Role in Deadlock
+    ------------------------------------  ---------------  ----------------------
+    FUN_1410e3160                          SkyrimSE.exe     Holds lock, calls dtor
+    sub_140C39ED0                          SkyrimSE.exe     Spinlock wait in dtor
+    BSWin32TaskletManager::sub_140C3B690   SkyrimSE.exe     Manages spinlock
+    BSWin32TaskletManager::sub_140C3B5C0   SkyrimSE.exe     Re-queue without clear
+    PathingTaskData::Func2_1410E0C80       SkyrimSE.exe     Sets needsRetry
+    FUN_1410e1d40                          SkyrimSE.exe     Needs mgr+8 lock
+    Mutex::Lock1_140132BD0                 SkyrimSE.exe     No-timeout spinlock
+
+No mod code participates in the deadlock chain. The three structural defects
+are all engine-level design issues:
+
+    Defect 1: Calling virtual destructors inside the mgr+8 critical section
+              (FUN_1410e3160).
+
+    Defect 2: Dual lifetime tracking (refcount vs spinlock) without
+              synchronization, allowing premature destruction attempts.
+
+    Defect 3: The retry path in BSWin32TaskletManager preserves the spinlock
+              across re-queue cycles, creating an extended window for the
+              race condition.
+
+14.2 What Triggers the Bug?
+
+The deadlock requires a specific race condition that depends on pathfinding
+concurrency pressure. The probability of triggering increases with:
+
+    Factor                                  Effect on Probability
+    --------------------------------------  ----------------------------
+    Number of active NPCs                   More pathing requests
+    NPC AI complexity (packages, combat)     More frequent re-pathing
+    NavMesh density / complexity             Longer pathfinding times
+    Broken/orphaned Papyrus scripts          NPCs stuck in re-path loops
+    NavMesh modifications from mods          Invalid path targets -> retries
+    Save game age (accumulated state)        All of the above compound
+
+The critical trigger is FUN_1410e2e60 returning false (pathing system busy),
+which causes Func2 to set needsRetry=1. This is more likely when many NPCs
+are simultaneously requesting pathfinding.
+
+14.3 Correlation with Player-Reported Symptoms
+
+Player report: "Freezes happen even with zero mods but the same save.
+Fresh save = no freeze. Standing still in the wilds = freeze. Issues
+existed from beginning of save but were extremely rare, now too common."
+
+This perfectly matches the analysis:
+
+    Observation                              Explanation
+    ---------------------------------------  ----------------------------------
+    "Zero mods, same save = freeze"          Save contains accumulated NPC/AI
+                                             state that generates high pathing
+                                             load. The bug is in the engine.
+
+    "Fresh save = no freeze"                 Fresh save has minimal active NPCs,
+                                             clean script state, low pathing
+                                             concurrency. Race window too small.
+
+    "Standing still = freeze"                NPC pathfinding is autonomous (AI
+                                             packages: patrol, wander, pursue).
+                                             Player action is irrelevant.
+
+    "Rare at start, common now"              Pathfinding pressure grows as:
+                                             - More areas explored = more NPCs
+                                             - More scripts accumulated
+                                             - More orphaned/broken references
+                                             - Save bloat increases overhead
+                                             Race probability scales with load.
+
+    "Heavily modded game"                    Mods add NPCs, AI packages, NavMesh
+                                             changes. Even after removal, save
+                                             retains accumulated state. Mods
+                                             amplify the trigger, not the bug.
+
+14.4 Probability Model
+
+    P(deadlock) ∝ P(retry) × P(concurrent_drain) × P(refcount_zero)
+
+    Where:
+      P(retry)           = probability that Func2 sets needsRetry=1
+                         ∝ concurrent_pathing_requests / system_capacity
+
+      P(concurrent_drain) = probability that Thread 19 drains the queue
+                            during the window between re-queue and
+                            worker completion
+                         ∝ queue_drain_frequency × retry_window_duration
+
+      P(refcount_zero)   = probability that the notification queue reference
+                           is the last reference to the object
+                         ∝ 1 / active_references_per_task
+
+    In a fresh save with ~20 active NPCs:
+      P(deadlock) per frame ≈ negligible (< 10^-8)
+
+    In a mature heavily-modded save with ~200+ active NPCs and script load:
+      P(deadlock) per frame ≈ small but observable over hours of play
+
+
+================================================================================
+15. UPDATED RECOMMENDED FIXES
+================================================================================
+
+15.1 Primary Fix: Move Destructors Outside Critical Section
+
+(Same as Section 11, reproduced for completeness)
+
+    void FUN_1410e3160_fixed(__int64 mgr) {
+        temp_destroy_list = {};
+
+        Mutex::Lock(mgr + 8);
+        // Collect objects to destroy
+        entries = *(mgr + 4296);
+        count = *(mgr + 4312);
+        for (i = 0; i < count; i++) {
+            obj = entries[i];
+            if (obj && --obj->refcount == 0)
+                temp_destroy_list.push(obj);
+        }
+        *(mgr + 4312) = 0;
+        // ... collect from result queue similarly ...
+        Mutex::Unlock(mgr + 8);
+
+        // Destroy outside lock - spinlock wait is now safe
+        for (obj in temp_destroy_list)
+            obj->vtable[0](obj, 1);
+    }
+
+15.2 Secondary Fix: Synchronize Refcount with Spinlock
+
+Prevent destruction attempts while the spinlock is set:
+
+    // In the notification queue drain loop:
+    obj = entries[i];
+    if (obj && InterlockedDecrement(&obj->refcount) == 0) {
+        if (InterlockedCompareExchange(&obj->executionSpinlock, 1, 0) == 0) {
+            // Spinlock acquired = not executing, safe to destroy
+            obj->vtable[0](obj, 1);
+        } else {
+            // Still executing, defer destruction
+            InterlockedIncrement(&obj->refcount);  // restore refcount
+            deferred_destroy_list.push(obj);        // try again later
+        }
+    }
+
+15.3 Tertiary Fix: Clear Spinlock in Re-Queue Path
+
+    void BSWin32TaskletManager::ReQueue(mgr, tasklet) {
+        // ... existing queue insertion logic ...
+        tasklet->needsRetry = 0;
+        *(DWORD*)(tasklet + 0x1C) = 0;  // ADD: clear spinlock before re-queue
+        _mm_mfence();                    // ADD: ensure visibility
+        // ... signal work event ...
+    }
+
+    Note: This fix alone is insufficient because there would still be a
+    brief window between clearing and re-dispatch. But combined with fix
+    15.1, it eliminates the race entirely.
+
+15.4 Quaternary Fix: Add Timeout to Mutex::Lock1
+
+    void Mutex::Lock1(Mutex *mtx, uint32_t spin_count) {
+        // ... existing logic ...
+        // Phase 2: Sleep loop WITH TIMEOUT
+        uint32_t total_attempts = 0;
+        while (true) {
+            Sleep(0);
+            if (!InterlockedCompareExchange(&mtx->LockCount, 1, 0)) break;
+            Sleep(1);
+            if (!InterlockedCompareExchange(&mtx->LockCount, 1, 0)) break;
+            if (++total_attempts >= MAX_LOCK_ATTEMPTS) {
+                // Log deadlock warning, break out, or crash gracefully
+                // instead of hanging forever
+                return LOCK_TIMEOUT;
+            }
+        }
+    }
+
+    This is a defense-in-depth measure. It would not prevent the deadlock
+    but would convert a permanent freeze into a recoverable error.
+
+
+================================================================================
+END OF ANALYSIS
+================================================================================
