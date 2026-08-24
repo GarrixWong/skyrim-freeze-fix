@@ -7,8 +7,18 @@ namespace Hooks
 		static void Hook()
 		{
 			auto address = REL::VariantID(40287, 41296, 0x6fae90).address();
-			auto lockOffset = REL::VariantOffset(0x39C, AE_CHECK(SKSE::RUNTIME_SSE_1_6_629, 0x39D, 0x3AB), 0x39C).offset();
-			auto unlockOffset = REL::VariantOffset(0x415, AE_CHECK(SKSE::RUNTIME_SSE_1_6_629, 0x416, 0x424), 0x415).offset();
+			const auto runtime = REL::Module::get().version();
+			std::size_t aeLockOffset = 0x3AB;
+			std::size_t aeUnlockOffset = 0x424;
+			if (runtime.compare(SKSE::RUNTIME_SSE_1_6_629) == std::strong_ordering::less) {
+				aeLockOffset = 0x39D;
+				aeUnlockOffset = 0x416;
+			} else if (runtime.compare(SKSE::RUNTIME_SSE_1_7_99) != std::strong_ordering::less) {
+				aeLockOffset = 0x1B8;
+				aeUnlockOffset = 0x2BE;
+			}
+			auto lockOffset = REL::VariantOffset(0x39C, aeLockOffset, 0x39C).offset();
+			auto unlockOffset = REL::VariantOffset(0x415, aeUnlockOffset, 0x415).offset();
 			_lockObj = reinterpret_cast<decltype(_lockObj)>(REL::VariantID(517924, 404440, 0x3000B78).address());
 
 			_lockForWrite = REL::VariantID(66977, 68234, 0xc421d0);

@@ -6,7 +6,7 @@ includes("lib/commonlibsse-ng")
 
 -- set project
 set_project("skyrim-freeze-fix")
-set_version("0.0.4")
+set_version("0.0.5")
 set_license("GPL-3.0")
 
 -- set defaults
